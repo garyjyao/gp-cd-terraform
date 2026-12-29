@@ -1,0 +1,91 @@
+
+name: GP CD - Terraform Deployment
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      configuration_id:
+        required: true
+        type: string
+      organization:
+        required: true
+        type: string
+    secrets:
+      TFE_TOKEN:
+        required: true
+    outputs:
+      run_id:
+        description: Terraform Enterprise run ID
+        value: ${{ jobs.deploy.outputs.run_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+
+    outputs:
+      run_id: ${{ steps.create.outputs.run_id }}
+
+    steps:
+      - name: Checkout GP CD implementation
+        uses: actions/checkout@v4
+        with:
+          repository: garyjyao/gp-cd-terraform
+          ref: v0.1.0
+          path: gp-cd
+          persist-credentials: false
+
+      - name: Validate environment
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+        run: |
+          case "$TARGET_ENV" in
+            dev|staging|prod)
+              echo "Environment accepted"
+              ;;
+            *)
+              echo "Invalid environment"
+              exit 1
+              ;;
+          esac
+
+      - name: Create Terraform run
+        id: create
+        env:
+          TFE_URL: https://app.terraform.io/api/v2
+          TFE_TOKEN: ${{ secrets.TFE_TOKEN }}
+          TFE_ORG: ${{ inputs.organization }}
+          TARGET_ENV: ${{ inputs.environment }}
+          CONFIG_ID: ${{ inputs.configuration_id }}
+        run: |
+          python3 gp-cd/scripts/tfe.py \
+            --organization "$TFE_ORG" \
+            --workspace "lab04-payments-$TARGET_ENV" \
+            --configuration-id "$CONFIG_ID" \
+            --message "GP CD: $GITHUB_REPOSITORY run $GITHUB_RUN_ID" \
+            > result.json
+
+          cat result.json
+
+          RUN_ID=$(jq -er '.run_id' result.json)
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Deployment summary
+        env:
+          RUN_ID: ${{ steps.create.outputs.run_id }}
+          TARGET_ENV: ${{ inputs.environment }}
+          CONFIG_ID: ${{ inputs.configuration_id }}
+        run: |
+          {
+            echo "## GP CD Terraform Deployment"
+            echo "- Environment: $TARGET_ENV"
+            echo "- Configuration: $CONFIG_ID"
+            echo "- TFE run: $RUN_ID"
+            echo "- Status: Run submitted"
+          } >> "$GITHUB_STEP_SUMMARY"
