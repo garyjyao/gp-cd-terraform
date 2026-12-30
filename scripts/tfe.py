@@ -1,3 +1,5 @@
+import sys
+import time
 import argparse
 import json
 import os
@@ -78,6 +80,52 @@ class TFEClient:
         return self.request(
             "GET", f"runs/{run_id}"
         )["data"]
+
+    
+    def wait_for_run(
+        self,
+        run_id,
+        timeout=1800,
+        interval=15,
+    ):
+        successful = {
+            "applied",
+            "planned_and_finished",
+        }
+
+        unsuccessful = {
+            "errored",
+            "canceled",
+            "force_canceled",
+            "discarded",
+        }
+
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            run = self.get_run(run_id)
+            status = run["attributes"]["status"]
+
+            print(
+                f"{run_id}: {status}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+            if status in successful:
+                return run
+
+            if status in unsuccessful:
+                raise RuntimeError(
+                    f"Terraform run ended: {status}"
+                )
+
+            time.sleep(interval)
+
+        raise TimeoutError(
+            f"Monitoring timed out for {run_id}. "
+            "Terraform run may still be active."
+        )
 
 
 def main():

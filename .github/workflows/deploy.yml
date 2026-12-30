@@ -7,7 +7,7 @@ on:
       environment:
         required: true
         type: string
-      configuration_id:
+      release_id:
         required: true
         type: string
       organization:
@@ -16,10 +16,8 @@ on:
     secrets:
       TFE_TOKEN:
         required: true
-    outputs:
-      run_id:
-        description: Terraform Enterprise run ID
-        value: ${{ jobs.deploy.outputs.run_id }}
+      REGISTRY_TOKEN:
+        required: true
 
 permissions:
   contents: read
@@ -27,33 +25,45 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     environment: ${{ inputs.environment }}
 
-    outputs:
-      run_id: ${{ steps.create.outputs.run_id }}
-
     steps:
-      - name: Checkout GP CD implementation
+      - name: Checkout GP CD
         uses: actions/checkout@v4
         with:
           repository: garyjyao/gp-cd-terraform
-          ref: v0.1.0
+          ref: v0.2.0
           path: gp-cd
           persist-credentials: false
 
-      - name: Validate environment
+      - name: Checkout release registry
+        uses: actions/checkout@v4
+        with:
+          repository: garyjyao/gp-cd-release-registry
+          token: ${{ secrets.REGISTRY_TOKEN }}
+          path: registry
+          persist-credentials: false
+
+      - name: Resolve and validate release
+        id: release
         env:
+          TFE_URL: https://app.terraform.io/api/v2
+          TFE_TOKEN: ${{ secrets.TFE_TOKEN }}
+          TFE_ORG: ${{ inputs.organization }}
+          RELEASE_ID: ${{ inputs.release_id }}
           TARGET_ENV: ${{ inputs.environment }}
         run: |
-          case "$TARGET_ENV" in
-            dev|staging|prod)
-              echo "Environment accepted"
-              ;;
-            *)
-              echo "Invalid environment"
-              exit 1
-              ;;
-          esac
+          python3 gp-cd/scripts/release.py \
+            --registry registry \
+            --application payments \
+            --release-id "$RELEASE_ID" \
+            --organization "$TFE_ORG" \
+            --environment "$TARGET_ENV" \
+            > release.json
+
+          CONFIG_ID=$(jq -er '.configuration_id' release.json)
+          echo "configuration_id=$CONFIG_ID" >> "$GITHUB_OUTPUT"
 
       - name: Create Terraform run
         id: create
@@ -62,30 +72,44 @@ jobs:
           TFE_TOKEN: ${{ secrets.TFE_TOKEN }}
           TFE_ORG: ${{ inputs.organization }}
           TARGET_ENV: ${{ inputs.environment }}
-          CONFIG_ID: ${{ inputs.configuration_id }}
+          CONFIG_ID: ${{ steps.release.outputs.configuration_id }}
+          RELEASE_ID: ${{ inputs.release_id }}
         run: |
           python3 gp-cd/scripts/tfe.py \
             --organization "$TFE_ORG" \
             --workspace "lab04-payments-$TARGET_ENV" \
             --configuration-id "$CONFIG_ID" \
-            --message "GP CD: $GITHUB_REPOSITORY run $GITHUB_RUN_ID" \
+            --message "GP CD: $RELEASE_ID GitHub run $GITHUB_RUN_ID" \
             > result.json
-
-          cat result.json
 
           RUN_ID=$(jq -er '.run_id' result.json)
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
 
-      - name: Deployment summary
+      - name: Monitor Terraform deployment
+        id: monitor
         env:
+          TFE_URL: https://app.terraform.io/api/v2
+          TFE_TOKEN: ${{ secrets.TFE_TOKEN }}
           RUN_ID: ${{ steps.create.outputs.run_id }}
+        run: |
+          python3 gp-cd/scripts/monitor.py \
+            --run-id "$RUN_ID" \
+            --timeout 1800
+
+      - name: Deployment summary
+        if: always()
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
           TARGET_ENV: ${{ inputs.environment }}
-          CONFIG_ID: ${{ inputs.configuration_id }}
+          RUN_ID: ${{ steps.create.outputs.run_id }}
+          CONFIG_ID: ${{ steps.release.outputs.configuration_id }}
+          MONITOR_RESULT: ${{ steps.monitor.outcome }}
         run: |
           {
-            echo "## GP CD Terraform Deployment"
+            echo "## GP CD Deployment"
+            echo "- Release: $RELEASE_ID"
             echo "- Environment: $TARGET_ENV"
             echo "- Configuration: $CONFIG_ID"
             echo "- TFE run: $RUN_ID"
-            echo "- Status: Run submitted"
+            echo "- Monitoring result: $MONITOR_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
